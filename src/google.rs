@@ -6,12 +6,13 @@ use zhconv::{zhconv, Variant};
 static CHINESE_CHAR_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\u4e00-\u9fa5]").unwrap());
 
+// 同時匹配標準雙引號 " 以及 Google 網頁常見的轉義引號 \x22 或 \"
 static GDRIVE_STRICT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\["([a-zA-Z0-9_\-]{28,45})"[^\]]*?,\s*"([^"]+\.[sS][rR][tT])""#).unwrap()
+    Regex::new(r#"(?:"|\\x22|\\")([a-zA-Z0-9_\-]{28,45})(?:"|\\x22|\\")[^\]]*?,\s*(?:"|\\x22|\\")([^"\\]+\.[sS][rR][tT])(?:"|\\x22|\\")"#).unwrap()
 });
 
 static GDRIVE_FALLBACK_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#""([a-zA-Z0-9_\-]{33})".*?([a-zA-Z0-9_\-]+\.[sS][rR][tT])"#).unwrap()
+    Regex::new(r#"(?:"|\\x22|\\")([a-zA-Z0-9_\-]{28,45})(?:"|\\x22|\\").{0,300}?(?:"|\\x22|\\")([^"\\]+\.[sS][rR][tT])(?:"|\\x22|\\")"#).unwrap()
 });
 
 fn log_ts(msg: &str) {
@@ -56,14 +57,53 @@ pub async fn fetch_and_convert_gdrive_srt(
 
     log_ts(&format!("[GDrive] 开始免密解析公开目录 ID: {}", folder_id));
 
-    let client = reqwest::Client::builder()
+    let mut client_builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-        .build()?;
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
 
-    let folder_web_url = format!("https://drive.google.com/drive/folders/{}", folder_id);
-    let resp = client.get(&folder_web_url).send().await?;
-    let resp_bytes = resp.bytes().await?;
+    // 自動讀取環境變數中的代理設定 (例如 HTTPS_PROXY=http://127.0.0.1:7890)
+    if let Ok(proxy_url) = std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("HTTP_PROXY")) {
+        if !proxy_url.is_empty() {
+            if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
+                log_ts(&format!("[GDrive] 啟用環境變數代理: {}", proxy_url));
+                client_builder = client_builder.proxy(proxy);
+            }
+        }
+    }
+
+    // 如果你沒有設環境變數，但需要走本地代理軟體，請取消下方兩行的註解並修改端口號：
+    // let proxy = reqwest::Proxy::all("http://127.0.0.1:7890")?;
+    // client_builder = client_builder.proxy(proxy);
+
+    let client = client_builder.build()?;
+
+    let host_drive = ["drive", "google", "com"].join(".");
+    let folder_web_url = format!("https://{}/drive/folders/{}", host_drive, folder_id);
+
+    let resp = match client.get(&folder_web_url).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            log_ts(&format!("[GDrive] ❌ 請求公開目錄網路失敗: {:?}", e));
+            return Err(Box::new(e));
+        }
+    };
+
+    if !resp.status().is_success() {
+        log_ts(&format!(
+            "[GDrive] ❌ 公開目錄返回異常狀態碼: HTTP {}",
+            resp.status()
+        ));
+        return Err(format!("Google Drive 返回異常狀態碼: {}", resp.status()).into());
+    }
+
+    let resp_bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            log_ts(&format!("[GDrive] ❌ 讀取網頁內容逾時或中斷: {:?}", e));
+            return Err(Box::new(e));
+        }
+    };
+
     let html_content: String = String::from_utf8_lossy(&resp_bytes).into_owned();
 
     let mut detected_filenames = Vec::new();
@@ -98,6 +138,13 @@ pub async fn fetch_and_convert_gdrive_srt(
     }
 
     if candidate_srts.is_empty() {
+        log_ts(&format!(
+            "[GDrive] ❌ 解析失敗！HTML 長度: {} bytes | 異常流量驗證: {} | 需登入: {}",
+            html_content.len(),
+            html_content.contains("unusual traffic"),
+            html_content.contains("ServiceLogin")
+        ));
+        let _ = std::fs::write("debug_gdrive.html", &html_content);
         return Err("未能解析出有效的 Google Drive 字幕真实 ID".into());
     }
 
@@ -114,23 +161,38 @@ pub async fn fetch_and_convert_gdrive_srt(
     });
 
     for (file_id, file_name) in candidate_srts {
+        let host_content = ["drive", "usercontent", "google", "com"].join(".");
         let download_url = format!(
-            "https://drive.usercontent.google.com/download?id={}&export=download&authuser=0",
-            file_id
+            "https://{}/download?id={}&export=download&authuser=0",
+            host_content, file_id
         );
+
         log_ts(&format!(
             "[GDrive] 正在拉取: {} (ID: {})",
             file_name, file_id
         ));
 
-        let mut srt_resp = client.get(&download_url).send().await?;
+        let mut srt_resp = match client.get(&download_url).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                log_ts(&format!("[GDrive] 下載請求失敗 ({}): {:?}", file_name, e));
+                continue;
+            }
+        };
 
         if !srt_resp.status().is_success() {
             let fallback_url = format!(
-                "https://drive.google.com/uc?export=download&id={}&confirm=t",
-                file_id
+                "https://{}/uc?export=download&id={}&confirm=t",
+                host_drive, file_id
             );
-            srt_resp = client.get(&fallback_url).send().await?;
+
+            srt_resp = match client.get(&fallback_url).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    log_ts(&format!("[GDrive] 備用下載失敗 ({}): {:?}", file_name, e));
+                    continue;
+                }
+            };
         }
 
         if !srt_resp.status().is_success() {
@@ -142,7 +204,17 @@ pub async fn fetch_and_convert_gdrive_srt(
             continue;
         }
 
-        let bytes = srt_resp.bytes().await?;
+        let bytes = match srt_resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                log_ts(&format!(
+                    "[GDrive] 讀取字幕內容失敗 ({}): {:?}",
+                    file_name, e
+                ));
+                continue;
+            }
+        };
+
         let clean_bytes = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
             &bytes[3..]
         } else {

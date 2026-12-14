@@ -5,13 +5,13 @@ use serenity::all::{
     ChannelId, CreateAttachment, CreateEmbed, CreateMessage, ExecuteWebhook, Http, Message,
     ReactionType, Webhook,
 };
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Instant;
 use tempfile::tempdir;
 use tokio::fs;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
-use zhconv::{Variant, zhconv};
+use zhconv::{zhconv, Variant};
 
 pub static CONCURRENCY_LIMITER: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(6)));
@@ -27,7 +27,6 @@ pub static GDRIVE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 static GENERIC_URL_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"https?://[^\s<>]+").unwrap());
 
-// ✅ 改为公开（加上 pub）：
 pub static CHINESE_CHAR_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\u4e00-\u9fa5]").unwrap());
 
@@ -40,13 +39,48 @@ pub fn log_ts(msg: &str) {
     println!("[{}] {}", now, msg);
 }
 
+// ==========================================
+// 异常与故障双轨数据结构
+// ==========================================
+
+/// 无字幕档案记录（源头缺字幕，重试无效，需人工核对）
+#[derive(Debug, Clone)]
+pub struct NoSrtRecord {
+    pub id: usize,
+    pub msg_id: Option<u64>,
+    pub msg_jump_url: Option<String>,
+    pub drive_url: String,
+    pub raw_text: String,
+    pub actual_files: Vec<String>, // 网盘里实际放了什么文件
+    pub recorded_time: String,
+}
+
+/// 网络/接口故障记录（可重试）
+// ✅ 在 #[derive(...)] 上方加上这一行：
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct NetworkRetryTask {
+    pub id: usize,
+    pub raw_text: String,
+    pub drive_url: Option<String>,
+    pub error_reason: String,
+    pub recorded_time: String,
+    pub mode: PipelineMode,
+}
+
+pub static NO_SRT_RECORDS: LazyLock<Arc<RwLock<Vec<NoSrtRecord>>>> =
+    LazyLock::new(|| Arc::new(RwLock::new(Vec::new())));
+
+pub static RETRY_QUEUE: LazyLock<Arc<RwLock<Vec<NetworkRetryTask>>>> =
+    LazyLock::new(|| Arc::new(RwLock::new(Vec::new())));
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipelineMode {
-    ProductToTest,       // 成品 -> 测试频道
-    ProductToFinal,      // 成品 -> 完稿频道
-    DraftToTest,         // 原稿 -> 测试频道
-    DraftToFinal,        // 原稿 -> 完稿频道
-    DualDraftAndProduct, // 原稿 -> 测试 & 成品 -> 完稿
+    ProductToTest,       // 动作 A1: 成品 -> 测试频道
+    ProductToFinal,      // 动作 A2: 成品 -> 完稿频道
+    DraftToTest,         // 动作 B1: 原稿 -> 测试频道
+    DraftToFinal,        // 动作 B2: 原稿 -> 完稿频道
+    DualDraftAndProduct, // 动作 C: 原稿 -> 测试频道 & 成品 -> 完稿频道
 }
 
 #[derive(Debug)]
@@ -65,7 +99,6 @@ pub fn is_system_or_drive_icon(url: &str) -> bool {
         || lower.contains("drive-thirdparty")
 }
 
-/// 核心通用搬运执行器（无论是右键菜单触发、还是剪贴簿触发，统一复用）
 pub async fn process_and_deliver(
     http: Arc<Http>,
     config: BotConfig,
@@ -103,10 +136,10 @@ pub async fn process_and_deliver(
     let mut log_detected_files: Vec<String> = Vec::new();
     let mut processed_srt_name = String::from("无");
     let mut validation_status = String::new();
-    let mut drive_source_display = String::from("文本直传（无网盘）");
+    let mut drive_source_display = String::from("直接消息（无网盘）");
     let mut warning_msg: Option<String> = None;
 
-    // 处理直接附件
+    // 处理消息直接上传的附件
     for (filename, url) in direct_attachments {
         let lower_name = filename.to_lowercase();
         if lower_name.ends_with(".srt") {
@@ -139,14 +172,15 @@ pub async fn process_and_deliver(
         }
     }
 
-    // 网盘抓取
+    // 网盘下载与两级错误拦截判定
     match &drive_type {
         CloudDriveType::Mega(mega_url) => {
             drive_source_display = mega_url.clone();
             let _permit = CONCURRENCY_LIMITER.acquire().await.unwrap();
+
             match fetch_and_convert_mega_srt(mega_url).await {
                 Ok((prod_files, all_files, chosen_srt, diff_res)) => {
-                    log_detected_files = all_files;
+                    log_detected_files = all_files.clone();
                     if let Some(name) = chosen_srt {
                         processed_srt_name = name;
                     }
@@ -156,18 +190,35 @@ pub async fn process_and_deliver(
                     for f in prod_files {
                         product_attachments.push(f);
                     }
+
+                    // 关键检查：若下载流程成功走完，但没有命中中文字幕 -> 登记入【无字幕档案】
+                    if product_attachments.is_empty() {
+                        record_no_srt(orig_msg, mega_url, &combined_raw_text, all_files);
+                    }
                 }
-                Err(e) => warning_msg = Some(format!("❌ MEGA 解析失败: {:?}", e)),
+                Err(e) => {
+                    let err_str = format!("{:?}", e);
+                    warning_msg = Some(format!("❌ MEGA 解析失败: {}", err_str));
+                    // 网络/命令故障 -> 登记入【可重试网络故障池】
+                    record_network_failure(
+                        orig_msg,
+                        Some(mega_url.clone()),
+                        &combined_raw_text,
+                        &err_str,
+                        mode,
+                    );
+                }
             }
         }
         CloudDriveType::GoogleDrive(gdrive_url) => {
             drive_source_display = gdrive_url.clone();
             let _permit = CONCURRENCY_LIMITER.acquire().await.unwrap();
+
             match google::fetch_and_convert_gdrive_srt(gdrive_url, verify_srt_diff_single_line)
                 .await
             {
                 Ok((prod_files, all_files, chosen_srt, diff_res)) => {
-                    log_detected_files = all_files;
+                    log_detected_files = all_files.clone();
                     if let Some(name) = chosen_srt {
                         processed_srt_name = name;
                     }
@@ -177,8 +228,30 @@ pub async fn process_and_deliver(
                     for f in prod_files {
                         product_attachments.push(f);
                     }
+
+                    if product_attachments.is_empty() {
+                        record_no_srt(orig_msg, gdrive_url, &combined_raw_text, all_files);
+                    }
                 }
-                Err(e) => warning_msg = Some(format!("❌ Google Drive 异常: {:?}", e)),
+                Err(e) => {
+                    let err_str = format!("{:?}", e);
+                    if err_str.contains("未检测到任何 .srt")
+                        || err_str.contains("未检测到包含中文字幕")
+                    {
+                        // 判定为无字幕内容异常
+                        record_no_srt(orig_msg, gdrive_url, &combined_raw_text, Vec::new());
+                    } else {
+                        // 判定为网络/请求错误
+                        record_network_failure(
+                            orig_msg,
+                            Some(gdrive_url.clone()),
+                            &combined_raw_text,
+                            &err_str,
+                            mode,
+                        );
+                    }
+                    warning_msg = Some(format!("❌ Google Drive 异常: {}", err_str));
+                }
             }
         }
         CloudDriveType::Unsupported(drive_name, url) => {
@@ -204,10 +277,11 @@ pub async fn process_and_deliver(
 
     let elapsed = format!("{:.2}", start_time.elapsed().as_secs_f32());
 
-    // 控制面板发送（仅限测试输出端）
+    // 控制面板发送 (唯一定向投递至测试输出端)
     if show_panel_mode {
         if let Some(test_out_cid) = t_out {
             let target_cid = ChannelId::new(test_out_cid);
+
             let file_list_str = if log_detected_files.is_empty() {
                 warning_msg
                     .clone()
@@ -255,10 +329,46 @@ pub async fn process_and_deliver(
             let panel_builder = CreateMessage::new().add_embed(embed);
             let _ = target_cid.send_message(&http, panel_builder).await;
             log_ts(&format!("🖥️ 控制面板已发送至测试输出端: {}", target_cid));
+        } else {
+            log_ts("🛡️ 未设置测试输出端，控制面板熔断静默！");
         }
     }
 
-    // 分发投递
+    // ==========================================
+    // 关键防线：半成品严格拦截守卫！
+    // 如果消息带有网盘链接，但未能成功提取中文字幕附件，严禁发布成品！
+    // ==========================================
+    let has_cloud_drive = !matches!(drive_type, CloudDriveType::None);
+    if has_cloud_drive && product_attachments.is_empty() {
+        log_ts(&format!(
+            "🛑 [拦截未完工稿件] 消息 [{}] 带有网盘链接但中文字幕提取失败！已坚决拦截发往完稿端，登记入重试库。",
+            orig_msg.map(|m| m.id.get()).unwrap_or(0)
+        ));
+
+        // 登记入重试队列（等待后续一键重拉）
+        record_network_failure(
+            orig_msg,
+            Some(drive_source_display.clone()),
+            &combined_raw_text,
+            "未能成功提取中文字幕（触发半成品拦截保护）",
+            mode,
+        );
+
+        // 如果配置了测试输出频道，向测试端发一条明确的告警卡片，让你知道哪篇被拦下了
+        if let Some(t_id) = t_out {
+            let warn_text = format!(
+                "🚨 **【未完工拦截警报】**\n• 原文片段: *{}*...\n• 网盘链接: {}\n❌ **原因**: 未能提取到有效中文字幕，已拦截成品发送！\n👉 请核查网盘，或稍后输入 `!rhys-retry` 重新拉取。",
+                combined_raw_text.chars().take(50).collect::<String>(),
+                drive_source_display
+            );
+            send_payload(&http, ChannelId::new(t_id), &warn_text, Vec::new()).await;
+        }
+
+        // 彻底终止后续完稿发送！
+        return;
+    }
+
+    // 分发执行
     match mode {
         PipelineMode::ProductToTest => {
             if let Some(t_id) = t_out {
@@ -281,7 +391,7 @@ pub async fn process_and_deliver(
                 product_attachments,
             )
             .await;
-            log_ts("📦 成品已成功投递至完稿频道与 Webhook！");
+            log_ts("📦 成品已完成投递流程！");
         }
         PipelineMode::DraftToTest => {
             if let Some(t_id) = t_out {
@@ -336,6 +446,64 @@ pub async fn process_and_deliver(
     }
 }
 
+// 记录无字幕档案
+fn record_no_srt(
+    orig_msg: Option<&Message>,
+    drive_url: &str,
+    raw_text: &str,
+    actual_files: Vec<String>,
+) {
+    let now = chrono::Local::now().format("%H:%M:%S").to_string();
+    let mut records = NO_SRT_RECORDS.write().unwrap();
+    let next_id = records.len() + 1;
+
+    let msg_id = orig_msg.map(|m| m.id.get());
+    let msg_jump_url = orig_msg.map(|m| m.link());
+
+    records.push(NoSrtRecord {
+        id: next_id,
+        msg_id,
+        msg_jump_url,
+        drive_url: drive_url.to_string(),
+        raw_text: raw_text.to_string(),
+        actual_files,
+        recorded_time: now,
+    });
+
+    log_ts(&format!(
+        "📭 [无字幕入账 #{}]: 消息 [{:?}] 网盘未检出中文字幕！已记录至档案室。",
+        next_id, msg_id
+    ));
+}
+
+// 记录网络故障重试池
+fn record_network_failure(
+    _orig_msg: Option<&Message>,
+    drive_url: Option<String>,
+    raw_text: &str,
+    error_msg: &str,
+    mode: PipelineMode,
+) {
+    let now = chrono::Local::now().format("%H:%M:%S").to_string();
+    let mut retries = RETRY_QUEUE.write().unwrap();
+    let next_id = retries.len() + 1;
+
+    retries.push(NetworkRetryTask {
+        id: next_id,
+        raw_text: raw_text.to_string(),
+        drive_url,
+        error_reason: error_msg.to_string(),
+        recorded_time: now,
+        mode,
+    });
+
+    log_ts(&format!(
+        "🔄 [网络故障入账 #{}]: 因网络或接口中断，已登记入待重试队列！",
+        next_id
+    ));
+}
+
+// 辅助函数：统一发送到完稿端 (Webhook + 主完稿频道)
 async fn send_to_final_targets(
     http: &Arc<Http>,
     p_out: Option<u64>,
@@ -348,9 +516,12 @@ async fn send_to_final_targets(
     }
     if let Some(p_id) = p_out {
         send_payload(http, ChannelId::new(p_id), text, attachments).await;
+    } else {
+        log_ts("⚠️ 尚未设置主完稿频道 (!rhys-output <ID>)，已跳过本地完稿投递！");
     }
 }
 
+// 辅助函数：严格定义为 4 个必要参数（消除参数数量不匹配与未使用警告）
 async fn send_payload(
     http: &Arc<Http>,
     channel_id: ChannelId,
@@ -360,6 +531,7 @@ async fn send_payload(
     if text.is_empty() && attachments.is_empty() {
         return;
     }
+
     let mut builder = CreateMessage::new();
     if !text.is_empty() {
         builder = builder.content(text);
@@ -367,7 +539,21 @@ async fn send_payload(
     for att in attachments {
         builder = builder.add_file(att);
     }
-    let _ = channel_id.send_message(http, builder).await;
+
+    match channel_id.send_message(http, builder).await {
+        Ok(_) => {
+            log_ts(&format!(
+                "📦 [投递成功] 成品已顺利送达频道: <#{}> (`{}`)",
+                channel_id, channel_id
+            ));
+        }
+        Err(why) => {
+            log_ts(&format!(
+                "❌ [投递失败] 无法发送到频道 [{}]！错误: {:?}",
+                channel_id, why
+            ));
+        }
+    }
 }
 
 async fn send_webhook(
@@ -384,7 +570,10 @@ async fn send_webhook(
         for att in attachments {
             exec = exec.add_file(att.clone());
         }
-        let _ = webhook.execute(http, false, exec).await;
+        match webhook.execute(http, false, exec).await {
+            Ok(_) => log_ts("🚀 [Webhook投递成功] 成品已同步空投至远程 Webhook！"),
+            Err(why) => log_ts(&format!("❌ [Webhook投递失败]: {:?}", why)),
+        }
     }
 }
 

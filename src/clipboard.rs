@@ -97,10 +97,9 @@ pub async fn start_clipboard_watcher(http: Arc<Http>, config: Arc<RwLock<BotConf
         ));
 
         let has_drive = MEGA_REGEX.is_match(trimmed) || GDRIVE_REGEX.is_match(trimmed);
-        let has_chinese = CHINESE_CHAR_REGEX.is_match(trimmed);
 
-        if !has_drive && !has_chinese {
-            log_ts("📋 内容未包含汉字或网盘链接，判定为普通复制，已忽略。");
+        // 核心铁律：只要没有网盘链接，一律当成日常普通复制，绝对不碰、直接跳过！
+        if !has_drive {
             continue;
         }
 
